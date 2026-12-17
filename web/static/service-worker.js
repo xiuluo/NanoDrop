@@ -1,4 +1,4 @@
-const CACHE_KEY = "nanodrop-pwa-v1";
+const CACHE_KEY = "nanodrop-pwa-v2";
 const scope = typeof globalThis !== "undefined" && typeof globalThis.addEventListener === "function" ? globalThis : self;
 
 async function precacheManifest() {
@@ -8,12 +8,20 @@ async function precacheManifest() {
   return bucket.addAll(urls);
 }
 
+async function cleanupAndClaim() {
+  if (typeof caches.keys === "function" && typeof caches.delete === "function") {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k !== CACHE_KEY).map((k) => caches.delete(k)));
+  }
+  return clients.claim();
+}
+
 scope.addEventListener("install", (ev) => {
   ev.waitUntil(precacheManifest());
 });
 
 scope.addEventListener("activate", (ev) => {
-  ev.waitUntil(clients.claim());
+  ev.waitUntil(cleanupAndClaim());
 });
 
 scope.addEventListener("fetch", (ev) => {
