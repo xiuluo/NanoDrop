@@ -1,32 +1,23 @@
-const CACHE_NAME = "DUMBDROP_PWA_CACHE_V1";
-const ASSETS_TO_CACHE = [];
+const CACHE_KEY = "nanodrop-pwa-v1";
+const scope = typeof globalThis !== "undefined" && typeof globalThis.addEventListener === "function" ? globalThis : self;
 
-const preload = async () => {
-  console.log("Installing web app");
-  return await caches.open(CACHE_NAME)
-    .then(async (cache) => {
-      console.log("caching index and important routes");
-      const response = await fetch("/asset-manifest.json");
-      const assets = await response.json();
-      ASSETS_TO_CACHE.push(...assets);
-      console.log("Assets Cached:", ASSETS_TO_CACHE);
-      return cache.addAll(ASSETS_TO_CACHE);
-  });
+async function precacheManifest() {
+  const bucket = await caches.open(CACHE_KEY);
+  const resp = await fetch("/asset-manifest.json");
+  const urls = await resp.json();
+  return bucket.addAll(urls);
 }
 
-// Fetch asset manifest dynamically
-globalThis.addEventListener("install", (event) => {
-  event.waitUntil(preload());
+scope.addEventListener("install", (ev) => {
+  ev.waitUntil(precacheManifest());
 });
 
-globalThis.addEventListener("activate", (event) => {
-  event.waitUntil(clients.claim());
+scope.addEventListener("activate", (ev) => {
+  ev.waitUntil(clients.claim());
 });
 
-globalThis.addEventListener("fetch", (event) => {
-  event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      return cachedResponse || fetch(event.request);
-    })
+scope.addEventListener("fetch", (ev) => {
+  ev.respondWith(
+    caches.match(ev.request).then((hit) => hit || fetch(ev.request))
   );
 });

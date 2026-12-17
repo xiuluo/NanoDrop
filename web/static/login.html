@@ -1,247 +1,107 @@
 <!DOCTYPE html>
 <html lang="zh-CN" data-theme="light">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{{SITE_TITLE}} - 登录</title>
-    <link rel="stylesheet" href="styles.css">
-    <link rel="icon" type="image/svg+xml" href="assets/icon.svg">
-    <style>
-        .login-container {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            min-height: 100vh;
-            padding: 1rem;
-        }
-
-        .pin-header {
-            text-align: center;
-            margin-bottom: 2rem;
-        }
-
-        .pin-header h1 {
-            margin-bottom: 0.5rem;
-        }
-
-        .pin-header h2 {
-            font-weight: 500;
-            opacity: 0.9;
-        }
-
-        #pin-form {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 0.5rem;
-            justify-content: center;
-            max-width: 100%;
-            padding: 2rem 1rem;
-        }
-
-        .error-message {
-            text-align: center;
-            margin-top: 1rem;
-            color: var(--danger-color);
-            max-width: 300px;
-            line-height: 1.4;
-        }
-
-        .pin-digit.locked {
-            opacity: 0.5;
-            cursor: not-allowed;
-            border-color: var(--danger-color);
-            background-color: var(--textarea-bg);
-        }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{{SITE_TITLE}} - 登录</title>
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" type="image/svg+xml" href="assets/icon.svg">
 </head>
 <body>
-    <div class="login-container">
-        <div class="pin-header">
-            <h1>{{SITE_TITLE}}</h1>
-            <h2>请输入访问 PIN 码</h2>
-        </div>
-        <form id="pin-form">
-            <!-- PIN inputs will be dynamically added here -->
-        </form>
-        <p id="pin-error" class="error-message"></p>
-    </div>
+<div class="login-container">
+  <div class="pin-header">
+    <h1>{{SITE_TITLE}}</h1>
+    <h2>请输入访问 PIN 码</h2>
+  </div>
+  <form id="pin-form"></form>
+  <p id="pin-error" class="error-message"></p>
+</div>
+<script>
+const form = document.getElementById("pin-form");
+const errEl = document.getElementById("pin-error");
+let inputs = [];
 
-    <script>
-        // Initialize theme
-        const savedTheme = localStorage.getItem('theme') || 
-            (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-        document.documentElement.setAttribute('data-theme', savedTheme);
+const saved = localStorage.getItem("theme") ||
+  (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+document.documentElement.setAttribute("data-theme", saved);
 
-        let pinLength = 4;  // Default length, will be updated from server
+const readPin = () => inputs.map((el) => el.value).join("");
 
-        // Create PIN input boxes
-        const createPinInputs = (length) => {
-            const form = document.getElementById('pin-form');
-            form.innerHTML = '';  // Clear existing inputs
-            for (let i = 0; i < length; i++) {
-                const input = document.createElement('input');
-                input.type = 'password';
-                input.className = 'pin-digit';
-                input.maxLength = 1;
-                input.pattern = '[0-9]';
-                input.inputMode = 'numeric';
-                input.autocomplete = 'off';
-                input.required = true;
-                form.appendChild(input);
-            }
-        };
+async function verify(pin) {
+  try {
+    const resp = await fetch("/api/auth/verify-pin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ pin }),
+    });
+    const data = await resp.json();
+    if (data.success) { window.location.href = "/"; return; }
 
-        // Handle PIN input
-        const handlePinInput = (e, index) => {
-            const input = e.target;
-            const form = document.getElementById('pin-form');
-            const inputs = [...form.querySelectorAll('.pin-digit')];
-            const value = input.value;
+    const msg = data.error || "";
+    const locked = msg.includes("Too many PIN verification attempts");
+    errEl.textContent = locked
+      ? "尝试次数过多，请稍后再试"
+      : msg === "Invalid PIN" ? "PIN 码错误，请重新输入" : (msg || "验证失败");
 
-            // Only allow numbers
-            if (!/^\d*$/.test(value)) {
-                input.value = '';
-                return;
-            }
+    inputs.forEach((el) => {
+      if (locked) { el.disabled = true; el.classList.add("locked"); }
+      else { el.value = ""; el.classList.remove("filled"); }
+    });
+    if (!locked && inputs[0]) inputs[0].focus();
+  } catch (err) {
+    console.error(err);
+    errEl.textContent = "验证 PIN 码时发生错误";
+  }
+}
 
-            if (value) {
-                input.classList.add('filled');
-                // Move to next input if available or submit if last
-                if (index < inputs.length - 1) {
-                    inputs[index + 1].focus();
-                } else {
-                    // Auto-submit when last digit is entered
-                    const pin = inputs.map(input => input.value).join('');
-                    if (pin.length === inputs.length) {
-                        verifyPin(pin);
-                    }
-                }
-            } else {
-                input.classList.remove('filled');
-            }
-        };
+function buildBoxes(len) {
+  form.innerHTML = "";
+  inputs = Array.from({ length: len }, (_, i) => {
+    const el = Object.assign(document.createElement("input"), {
+      type: "password", className: "pin-digit", maxLength: 1,
+      pattern: "[0-9]", inputMode: "numeric", autocomplete: "off", required: true,
+    });
+    el.addEventListener("input", () => {
+      if (!/^\d*$/.test(el.value)) { el.value = ""; el.classList.remove("filled"); return; }
+      el.classList.toggle("filled", Boolean(el.value));
+      if (!el.value) return;
+      if (i < inputs.length - 1) inputs[i + 1].focus();
+      else { const pin = readPin(); if (pin.length === inputs.length) verify(pin); }
+    });
+    el.addEventListener("keydown", (ev) => {
+      if (ev.key === "Backspace" && !el.value && i > 0) {
+        const prev = inputs[i - 1];
+        prev.focus(); prev.value = ""; prev.classList.remove("filled");
+      }
+    });
+    el.addEventListener("paste", (ev) => {
+      ev.preventDefault();
+      const raw = (ev.clipboardData || window.clipboardData)?.getData("text") || "";
+      const digits = raw.replace(/\D/g, "").slice(0, inputs.length);
+      if (!digits) return;
+      [...digits].forEach((d, k) => { inputs[k].value = d; inputs[k].classList.add("filled"); });
+      if (digits.length === inputs.length) verify(digits);
+      else inputs[digits.length].focus();
+    });
+    form.appendChild(el);
+    return el;
+  });
+  form.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const pin = readPin();
+    if (pin.length === inputs.length) verify(pin);
+  });
+  if (inputs[0]) inputs[0].focus();
+}
 
-        // Handle form submission
-        const verifyPin = async (pin) => {
-            try {
-                const response = await fetch('/api/auth/verify-pin', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ pin }),
-                    credentials: 'include', // Ensure cookies are sent
-                });
-                const data = await response.json();
-                
-                // Simplified success and error handling
-                if (data.success) {
-                    window.location.href = '/';
-                } else {
-                    // Determine if it's a lockout scenario
-                    const rawError = data.error || '';
-                    const isLockedOut = rawError.includes('Too many PIN verification attempts');
-                    document.getElementById('pin-error').textContent = isLockedOut
-                        ? '尝试次数过多，请稍后再试'
-                        : (rawError === 'Invalid PIN' ? 'PIN 码错误，请重新输入' : (rawError || '验证失败'));
-                    
-                    const inputs = [...document.querySelectorAll('.pin-digit')];
-                    if (isLockedOut) {
-                        // Disable inputs if locked out
-                        inputs.forEach(input => {
-                            input.disabled = true;
-                            input.classList.add('locked');
-                        });
-                    } else {
-                        // Reset inputs for other error types
-                        inputs.forEach(input => {
-                            input.value = '';
-                            input.classList.remove('filled');
-                        });
-                        inputs[0].focus();
-                    }
-                }
-            } catch (err) {
-                console.error('Error verifying PIN:', err);
-                document.getElementById('pin-error').textContent = '验证 PIN 码时发生错误';
-            }
-        };
-
-        // Setup PIN handling
-        const setupPinHandling = () => {
-            const form = document.getElementById('pin-form');
-            const inputs = [...form.querySelectorAll('.pin-digit')];
-
-            inputs.forEach((input, index) => {
-                input.addEventListener('input', (e) => handlePinInput(e, index));
-                input.addEventListener('keydown', (e) => {
-                    if (e.key === 'Backspace' && !input.value && index > 0) {
-                        inputs[index - 1].focus();
-                        inputs[index - 1].value = '';
-                        inputs[index - 1].classList.remove('filled');
-                    }
-                });
-                // Handle paste event
-                input.addEventListener('paste', (e) => {
-                    e.preventDefault();
-                    const pastedData = e.clipboardData.getData('text').replace(/\D/g, '').slice(0, inputs.length);
-                    if (pastedData.length > 0) {
-                        pastedData.split('').forEach((digit, i) => {
-                            if (i < inputs.length) {
-                                inputs[i].value = digit;
-                                inputs[i].classList.add('filled');
-                            }
-                        });
-                        if (pastedData.length === inputs.length) {
-                            verifyPin(pastedData);
-                        } else if (pastedData.length < inputs.length) {
-                            inputs[pastedData.length].focus();
-                        }
-                    }
-                });
-            });
-
-            form.addEventListener('submit', (e) => {
-                e.preventDefault();
-                const pin = inputs.map(input => input.value).join('');
-                if (pin.length === inputs.length) {
-                    verifyPin(pin);
-                }
-            });
-
-            // Focus first input
-            inputs[0].focus();
-        };
-
-        // Check PIN length and initialize
-        fetch('/api/auth/pin-required')
-            .then(response => {
-                if (response.status === 429) {
-                    throw new Error('尝试次数过多，请稍后再试。');
-                }
-                return response.json();
-            })
-            .then(data => {
-                if (data.required) {
-                    pinLength = data.length;
-                    createPinInputs(pinLength);
-                    setupPinHandling();
-                } else {
-                    window.location.href = '/';
-                }
-            })
-            .catch(err => {
-                console.error('Error checking PIN requirement:', err);
-                const errorMessage = err.message === '尝试次数过多，请稍后再试。' 
-                    ? err.message 
-                    : '检查 PIN 配置时出错';
-                document.getElementById('pin-error').textContent = errorMessage;
-                // Prevent refresh loop by disabling the PIN input form
-                const pinContainer = document.getElementById('pin-container');
-                if (pinContainer) {
-                    pinContainer.style.opacity = '0.5';
-                    pinContainer.style.pointerEvents = 'none';
-                }
-            });
-    </script>
+fetch("/api/auth/pin-required")
+  .then((r) => { if (r.status === 429) throw new Error("429"); return r.json(); })
+  .then((cfg) => { if (!cfg.required) window.location.href = "/"; else buildBoxes(cfg.length || 4); })
+  .catch((err) => {
+    console.error(err);
+    errEl.textContent = err && err.message === "429" ? "尝试次数过多，请稍后再试。" : "检查 PIN 配置时出错";
+  });
+</script>
 </body>
 </html>
