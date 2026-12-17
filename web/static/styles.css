@@ -836,3 +836,59 @@ button:disabled {
     animation-duration: 0.01ms !important;
   }
 }
+
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.icon-link {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: var(--container-bg);
+  color: var(--text-color);
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.icon-link:hover {
+  background: var(--surface-subtle);
+  border-color: var(--border-strong);
+}
+
+.icon-link:focus-visible {
+  outline: none;
+  box-shadow: var(--ring);
+}
+
+.icon-link svg {
+  width: 20px;
+  height: 20px;
+}
+
+.app-footer {
+  text-align: center;
+  padding: 0.5rem 0 0.25rem;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.app-footer a {
+  color: var(--text-muted);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.app-footer a:hover {
+  color: var(--highlight-color);
+  text-decoration: underline;
+}

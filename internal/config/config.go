@@ -78,7 +78,7 @@ func Load() (*Config, error) {
 
 	return &Config{
 		Port:                port,
-		SiteTitle:           envStr("DUMBDROP_TITLE", "DumbDrop"),
+		SiteTitle:           envStr("DUMBDROP_TITLE", "NanoDrop"),
 		MaxFileSizeMB:       maxMB,
 		MaxFileSizeBytes:    maxMB << 20,
 		PIN:                 strings.TrimSpace(os.Getenv("DUMBDROP_PIN")),
