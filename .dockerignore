@@ -1,0 +1,10 @@
+.git
+.github
+.gitignore
+README.md
+LICENSE
+demo.md
+docker-compose.yml
+docs
+uploads
+*.md
