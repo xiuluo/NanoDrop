@@ -18,7 +18,7 @@ import (
 )
 
 func main() {
-	healthcheck := flag.Bool("healthcheck", false, "run HTTP healthcheck against local server and exit")
+	probe := flag.Bool("healthcheck", false, "run HTTP healthcheck against local server and exit")
 	flag.Parse()
 
 	cfg, err := config.Load()
@@ -26,110 +26,91 @@ func main() {
 		fmt.Fprintf(os.Stderr, "config error: %v\n", err)
 		os.Exit(1)
 	}
-
-	if *healthcheck {
-		os.Exit(runHealthcheck(cfg.Port))
+	if *probe {
+		os.Exit(checkHealth(cfg.Port))
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
-	}))
-
-	mgr, err := upload.NewManager(cfg, logger)
+	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	mgr, err := upload.NewManager(cfg, log)
 	if err != nil {
-		logger.Error("failed to initialize upload manager", "err", err)
+		log.Error("failed to initialize upload manager", "err", err)
 		os.Exit(1)
 	}
 	defer mgr.Close()
 
-	srv, err := server.New(cfg, mgr, logger)
+	srv, err := server.New(cfg, mgr, log)
 	if err != nil {
-		logger.Error("failed to initialize server", "err", err)
+		log.Error("failed to initialize server", "err", err)
 		os.Exit(1)
 	}
 
-	httpServer := &http.Server{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+	httpSrv := &http.Server{
+		Addr: fmt.Sprintf(":%d", cfg.Port), Handler: srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Periodic background cleanup for abandoned .part files and rate-limit buckets.
-	go func() {
-		ticker := time.NewTicker(15 * time.Minute)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				mgr.CleanupStale(2 * time.Hour)
-				srv.CleanupMaintenance()
-			}
-		}
-	}()
-
-	// Optional TTL-based auto-cleanup for uploaded files (disabled by default).
+	go runLoop(ctx, 15*time.Minute, false, func() {
+		mgr.CleanupStale(2 * time.Hour)
+		srv.CleanupMaintenance()
+	})
 	if cfg.AutoCleanupEnabled && cfg.AutoCleanupAfter > 0 {
-		go func() {
-			mgr.CleanupExpiredFiles()
-			ticker := time.NewTicker(cfg.AutoCleanupInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					mgr.CleanupExpiredFiles()
-				}
-			}
-		}()
+		go runLoop(ctx, cfg.AutoCleanupInterval, true, func() { mgr.CleanupExpiredFiles() })
 	}
 
-	errCh := make(chan error, 1)
+	serveErr := make(chan error, 1)
 	go func() {
-		logger.Info("DumbDrop started",
-			"version", server.Version,
-			"port", cfg.Port,
-			"upload_dir", cfg.UploadDir,
-			"max_file_size_mb", cfg.MaxFileSizeMB,
-			"pin_enabled", cfg.PIN != "",
-			"auto_cleanup_enabled", cfg.AutoCleanupEnabled,
-			"auto_cleanup_after", cfg.AutoCleanupAfter.String(),
+		log.Info("DumbDrop started",
+			"version", server.Version, "port", cfg.Port, "upload_dir", cfg.UploadDir,
+			"max_file_size_mb", cfg.MaxFileSizeMB, "pin_enabled", cfg.PIN != "",
+			"auto_cleanup_enabled", cfg.AutoCleanupEnabled, "auto_cleanup_after", cfg.AutoCleanupAfter.String(),
 		)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
 		}
-		close(errCh)
+		close(serveErr)
 	}()
 
 	select {
-	case err := <-errCh:
+	case err := <-serveErr:
 		if err != nil {
-			logger.Error("server exited with error", "err", err)
+			log.Error("server exited with error", "err", err)
 			os.Exit(1)
 		}
 	case <-ctx.Done():
-		logger.Info("shutting down gracefully...")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		log.Info("shutting down gracefully...")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		if err := httpServer.Shutdown(shutdownCtx); err != nil {
-			logger.Error("graceful shutdown failed", "err", err)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			log.Error("graceful shutdown failed", "err", err)
 		}
 	}
 }
 
-func runHealthcheck(port int) int {
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
+func runLoop(ctx context.Context, interval time.Duration, immediate bool, fn func()) {
+	if immediate {
+		fn()
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			fn()
+		}
+	}
+}
+
+func checkHealth(port int) int {
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
 	if err != nil {
 		return 1
 	}
-	defer resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusOK {
 		return 0
 	}

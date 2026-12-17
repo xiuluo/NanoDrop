@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -18,207 +19,173 @@ const (
 	LockoutPeriod  = 15 * time.Minute
 )
 
-type attemptRecord struct {
-	failures    int
+type pinState struct {
+	fails       int
 	lockedUntil time.Time
-	lastSeen    time.Time
+	seenAt      time.Time
 }
 
-// PINManager manages optional PIN authentication with constant-time comparison,
-// HMAC-derived session cookies (never storing raw PIN in cookies), and per-IP
-// brute-force lockout.
 type PINManager struct {
-	pin         string
-	pinHash     [32]byte
-	cookieToken string
-	mu          sync.Mutex
-	attempts    map[string]*attemptRecord
+	pin      string
+	digest   [32]byte
+	token    string
+	mu       sync.Mutex
+	attempts map[string]*pinState
 }
 
-// NewPINManager initializes a PINManager. If pin is empty, auth is disabled.
 func NewPINManager(pin string) *PINManager {
-	pm := &PINManager{
-		pin:      pin,
-		attempts: make(map[string]*attemptRecord),
-	}
+	pm := &PINManager{pin: pin, attempts: make(map[string]*pinState)}
 	if pin != "" {
-		pm.pinHash = sha256.Sum256([]byte(pin))
+		pm.digest = sha256.Sum256([]byte(pin))
 		mac := hmac.New(sha256.New, []byte(pin))
 		mac.Write([]byte("dumbdrop-session-v2"))
-		pm.cookieToken = hex.EncodeToString(mac.Sum(nil))
+		pm.token = hex.EncodeToString(mac.Sum(nil))
 	}
 	return pm
 }
 
-func (p *PINManager) Required() bool {
-	return p.pin != ""
-}
+func (p *PINManager) Required() bool      { return p.pin != "" }
+func (p *PINManager) Length() int         { return utf8.RuneCountInString(p.pin) }
+func (p *PINManager) CookieToken() string { return p.token }
 
-func (p *PINManager) Length() int {
-	return len([]rune(p.pin))
-}
-
-func (p *PINManager) CookieToken() string {
-	return p.cookieToken
-}
-
-// Verify checks a submitted PIN for clientIP with brute-force lockout protection.
-func (p *PINManager) Verify(clientIP, submitted string) (ok bool, locked bool, retryAfter time.Duration) {
+func (p *PINManager) Verify(clientIP, submitted string) (bool, bool, time.Duration) {
 	if !p.Required() {
 		return true, false, 0
 	}
-
 	now := time.Now()
 	p.mu.Lock()
-	rec := p.attempts[clientIP]
-	if rec != nil && now.Before(rec.lockedUntil) {
-		rem := time.Until(rec.lockedUntil)
+	if st := p.attempts[clientIP]; st != nil && now.Before(st.lockedUntil) {
+		wait := time.Until(st.lockedUntil)
 		p.mu.Unlock()
-		return false, true, rem
+		return false, true, wait
 	}
 	p.mu.Unlock()
 
-	subHash := sha256.Sum256([]byte(submitted))
-	matched := subtle.ConstantTimeCompare(p.pinHash[:], subHash[:]) == 1
+	cand := sha256.Sum256([]byte(submitted))
+	ok := subtle.ConstantTimeCompare(p.digest[:], cand[:]) == 1
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if matched {
+	if ok {
 		delete(p.attempts, clientIP)
 		return true, false, 0
 	}
-	if rec == nil {
-		rec = &attemptRecord{}
-		p.attempts[clientIP] = rec
+	st := p.attempts[clientIP]
+	if st == nil {
+		st = &pinState{}
+		p.attempts[clientIP] = st
 	}
-	rec.failures++
-	rec.lastSeen = now
-	if rec.failures >= MaxPINAttempts {
-		rec.lockedUntil = now.Add(LockoutPeriod)
-		rec.failures = 0
+	st.fails++
+	st.seenAt = now
+	if st.fails >= MaxPINAttempts {
+		st.lockedUntil = now.Add(LockoutPeriod)
+		st.fails = 0
 		return false, true, LockoutPeriod
 	}
 	return false, false, 0
 }
 
-// IsAuthenticated validates the request cookie against the expected HMAC token.
 func (p *PINManager) IsAuthenticated(r *http.Request) bool {
 	if !p.Required() {
 		return true
 	}
 	c, err := r.Cookie(CookieName)
-	if err != nil || c.Value == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(p.cookieToken)) == 1
+	return err == nil && c.Value != "" && subtle.ConstantTimeCompare([]byte(c.Value), []byte(p.token)) == 1
 }
 
-// Cleanup removes expired attempt records to bound memory usage.
 func (p *PINManager) Cleanup() {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for ip, rec := range p.attempts {
-		if now.After(rec.lockedUntil) && now.Sub(rec.lastSeen) > LockoutPeriod*2 {
+	for ip, st := range p.attempts {
+		if now.After(st.lockedUntil) && now.Sub(st.seenAt) > 2*LockoutPeriod {
 			delete(p.attempts, ip)
 		}
 	}
 }
 
-type bucket struct {
-	tokens   float64
-	lastTick time.Time
+type tokenBucket struct {
+	avail float64
+	at    time.Time
 }
 
-// RateLimiter is a lightweight per-IP token-bucket rate limiter.
 type RateLimiter struct {
-	ratePerSec float64
-	burst      float64
-	mu         sync.Mutex
-	buckets    map[string]*bucket
+	perSec  float64
+	cap     float64
+	mu      sync.Mutex
+	entries map[string]*tokenBucket
 }
 
-// NewRateLimiter creates a limiter allowing `limit` requests per `window`.
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 	return &RateLimiter{
-		ratePerSec: float64(limit) / window.Seconds(),
-		burst:      float64(limit),
-		buckets:    make(map[string]*bucket),
+		perSec:  float64(limit) / window.Seconds(),
+		cap:     float64(limit),
+		entries: make(map[string]*tokenBucket),
 	}
 }
 
-// Allow consumes one token for key and reports whether the request is permitted.
 func (rl *RateLimiter) Allow(key string) bool {
 	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	b, ok := rl.buckets[key]
+	b, ok := rl.entries[key]
 	if !ok {
-		rl.buckets[key] = &bucket{tokens: rl.burst - 1, lastTick: now}
+		rl.entries[key] = &tokenBucket{avail: rl.cap - 1, at: now}
 		return true
 	}
-	elapsed := now.Sub(b.lastTick).Seconds()
-	b.lastTick = now
-	b.tokens += elapsed * rl.ratePerSec
-	if b.tokens > rl.burst {
-		b.tokens = rl.burst
-	}
-	if b.tokens < 1 {
+	b.avail = min(rl.cap, b.avail+now.Sub(b.at).Seconds()*rl.perSec)
+	b.at = now
+	if b.avail < 1 {
 		return false
 	}
-	b.tokens--
+	b.avail--
 	return true
 }
 
-// Cleanup evicts idle IP buckets.
 func (rl *RateLimiter) Cleanup(maxIdle time.Duration) {
 	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	for k, b := range rl.buckets {
-		if now.Sub(b.lastTick) > maxIdle {
-			delete(rl.buckets, k)
+	for k, b := range rl.entries {
+		if now.Sub(b.at) > maxIdle {
+			delete(rl.entries, k)
 		}
 	}
 }
 
-// ClientIP extracts the client IP address, honoring X-Forwarded-For / X-Real-IP
-// only when trustProxy is enabled and the direct peer is trusted.
 func ClientIP(r *http.Request, trustProxy bool, trustedCIDRs []*net.IPNet) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		host = r.RemoteAddr
+		peer = r.RemoteAddr
 	}
 	if !trustProxy {
-		return host
+		return peer
 	}
 	if len(trustedCIDRs) > 0 {
-		peerIP := net.ParseIP(host)
-		if peerIP == nil {
-			return host
-		}
-		trusted := false
-		for _, cidr := range trustedCIDRs {
-			if cidr.Contains(peerIP) {
-				trusted = true
-				break
+		ip := net.ParseIP(peer)
+		trusted := ip != nil
+		if trusted {
+			trusted = false
+			for _, cidr := range trustedCIDRs {
+				if cidr.Contains(ip) {
+					trusted = true
+					break
+				}
 			}
 		}
 		if !trusted {
-			return host
+			return peer
 		}
 	}
 	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if net.ParseIP(first) != nil {
-			return first
+		first, _, _ := strings.Cut(xff, ",")
+		if ip := strings.TrimSpace(first); net.ParseIP(ip) != nil {
+			return ip
 		}
 	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		if net.ParseIP(xri) != nil {
-			return xri
-		}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" && net.ParseIP(xri) != nil {
+		return xri
 	}
-	return host
+	return peer
 }
